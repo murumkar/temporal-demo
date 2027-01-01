@@ -111,17 +111,32 @@ class ProvisioningActivities:
     def delete_database(self, env_id: str) -> None:
         self.cloud.delete_database(env_id)
 
-    # ------------------------------------------------------- IAM and secrets
+    # -------------------------------------------------------------------- IAM
 
     @activity.defn
     @classify_errors
-    def create_iam_and_secrets(self, inp: StepInput) -> ResourceRef:
-        return _ref("iam_secrets", self.cloud.create_iam_and_secrets(inp.env_id, inp.team))
+    def create_iam(self, inp: StepInput) -> ResourceRef:
+        return _ref("iam", self.cloud.create_iam(inp.env_id, inp.team))
 
     @activity.defn
     @classify_errors
-    def delete_iam_and_secrets(self, env_id: str) -> None:
-        self.cloud.delete_iam_and_secrets(env_id)
+    def delete_iam(self, env_id: str) -> None:
+        self.cloud.delete_iam(env_id)
+
+    # ------------------------------------------------------- Secrets Manager
+
+    @activity.defn
+    @classify_errors
+    def create_secrets(self, inp: StepInput) -> ResourceRef:
+        return _ref("secrets", self.cloud.create_secrets(
+            inp.env_id, inp.team,
+            inp.depends_on["db_endpoint"],
+            inp.depends_on["role_arn"]))
+
+    @activity.defn
+    @classify_errors
+    def delete_secrets(self, env_id: str) -> None:
+        self.cloud.delete_secrets(env_id)
 
     # ------------------------------------------------------------- namespace
 
@@ -139,13 +154,13 @@ class ProvisioningActivities:
 
     @activity.defn
     @classify_errors
-    def register_service(self, inp: StepInput) -> ResourceRef:
-        return _ref("service", self.cloud.register_service(inp.env_id, inp.team))
+    def register_ingress(self, inp: StepInput) -> ResourceRef:
+        return _ref("ingress", self.cloud.register_ingress(inp.env_id, inp.team))
 
     @activity.defn
     @classify_errors
-    def deregister_service(self, env_id: str) -> None:
-        self.cloud.deregister_service(env_id)
+    def deregister_ingress(self, env_id: str) -> None:
+        self.cloud.deregister_ingress(env_id)
 
     @activity.defn
     @classify_errors

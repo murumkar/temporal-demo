@@ -52,8 +52,8 @@ def test_network_delete_blocked_while_database_exists(aws):
 
 
 def test_iam_role_adopted_or_refused(aws):
-    first = aws.create_iam_and_secrets("dev-4", "payments")
-    again = aws.create_iam_and_secrets("dev-4", "payments")
+    first = aws.create_iam("dev-4", "payments")
+    again = aws.create_iam("dev-4", "payments")
     assert not first["adopted"] and again["adopted"]
 
     # A role with our naming scheme that someone else owns must not be adopted.
@@ -62,7 +62,7 @@ def test_iam_role_adopted_or_refused(aws):
         AssumeRolePolicyDocument=json.dumps({"Version": "2012-10-17", "Statement": []}),
         Tags=[{"Key": "EnvId", "Value": "someone-else"}])
     with pytest.raises(ResourceConflict):
-        aws.create_iam_and_secrets("dev-5", "payments")
+        aws.create_iam("dev-5", "payments")
 
-    aws.delete_iam_and_secrets("dev-4")
-    aws.delete_iam_and_secrets("dev-4")  # idempotent
+    aws.delete_iam("dev-4")
+    aws.delete_iam("dev-4")  # idempotent

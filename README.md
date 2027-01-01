@@ -4,7 +4,165 @@ A working prototype for **Scenario 3 (DevOps Use Case)** from the Temporal Solut
 
 **Customer**: Northwind Systems — a mid-sized eng org where self-service environment provisioning runs on brittle scripts and manual runbooks. Partial failures leave orphaned cloud resources; there is no reliable answer to "what happened to env X?"
 
-**Workflow**: `request → plan → human approval → provision (network, database, IAM, K8s namespace, mesh/LB, DNS, observability) → verify → READY`
+---
+
+## Workflow: Happy Path
+
+```
+Developer / Portal
+       │  submit(env_id, team, size)
+       ▼
+  ┌─────────────────────────────────────────────────────────────┐
+  │  ProvisionEnvironmentWorkflow                               │
+  │                                                             │
+  │  [1] VALIDATING     validate request (env_id format, size)  │
+  │         │                                                   │
+  │  [2] AWAITING       generate cost plan → notify approver    │
+  │      APPROVAL  ◄──── approver sends approve / reject        │
+  │         │            (durable timer; nothing created yet)   │
+  │         │ approved                                          │
+  │  [3] PROVISIONING                                           │
+  │      │                                                      │
+  │      ├─ network      VPC + subnets + security group         │
+  │      │      │                                               │
+  │      │   ┌──┴──────────────────┐                           │
+  │      │   │                     │  (parallel — both need     │
+  │      ├─ database*          IAM + policy    the network,    │
+  │      │   └── polls every 30s   (app role)  no ordering     │
+  │      │        until "available"             between them)  │
+  │      │                         │                           │
+  │      │   └─────────────────────┘                           │
+  │      │                                                      │
+  │      ├─ secrets      DB credentials in Secrets Manager     │
+  │      │               (needs DB endpoint + IAM role ARN)    │
+  │      │                                                      │
+  │      ├─ namespace    Kubernetes namespace                   │
+  │      ├─ ingress      Istio VirtualService route on          │
+  │      │               shared ALB → this namespace            │
+  │      ├─ dns          DNS record → shared ALB hostname       │
+  │      └─ observability  Grafana dashboard registration       │
+  │                                                             │
+  │  [4] VERIFYING      6 health checks with heartbeating       │
+  │         │           (db_connect, secret_readable,           │
+  │         │            namespace_ready, lb_healthy,           │
+  │         │            dns_resolves, smoke_request)           │
+  │         ▼                                                   │
+  │      ✅ READY        endpoint returned to developer         │
+  └─────────────────────────────────────────────────────────────┘
+
+* Database is async: workflow starts creation, then polls with durable
+  workflow.sleep timers — no worker thread held, survives restarts.
+```
+
+**System boundaries:** cloud control plane (AWS/GCP/Azure), Kubernetes API, DNS, Secrets Manager, and observability registration are all called via Activities. The workflow itself contains only orchestration logic.
+
+---
+
+## What the Developer Gets
+
+Once the workflow reaches READY, the provisioned environment is immediately
+usable. The developer deploys their application into the namespace and traffic
+flows through the shared ALB:
+
+```
+Developer's laptop / CI pipeline
+        │
+        │  https://dev-42.envs.northwind.internal/api
+        ▼
+   Shared ALB  (one per cluster, already exists)
+        │  host-based routing rule added by ingress step:
+        │  dev-42.envs.northwind.internal → namespace env-dev-42
+        ▼
+   Istio VirtualService  (registered during provisioning)
+        │
+        ▼
+   Kubernetes namespace: env-dev-42
+        ├─ checkout-service Pod  ← deployed by payments team
+        └─ Postgres (env-dev-42-db.internal:5432, credentials in Secrets Manager)
+```
+
+The ingress step adds a **host-based routing rule** to the shared ALB so that
+`dev-42.envs.northwind.internal` reaches this namespace. Without it the namespace
+exists but is unreachable from outside the cluster.
+
+---
+
+## Workflow: Failure Path
+
+### Level 1 — A provisioning step fails (clean rollback)
+
+```
+  PROVISIONING
+  ├─ network      ✅  vpc-dev-42, subnet-a, subnet-b
+  ├─ database     ✅  dev-42-db.internal:5432
+  ├─ iam          ✅  arn:aws:iam::…:role/env-dev-42-app
+  ├─ secrets      ✅  arn:aws:secretsmanager:…:secret:env-dev-42/db
+  ├─ namespace    ✅  env-dev-42
+  └─ ingress      ❌  AccessDenied  (no permission to register route on ALB)
+                       non-retryable → stop immediately, start compensating
+         │
+         ▼
+  COMPENSATING  — undo in reverse dependency order
+  ├─ namespace    ↩  deleted
+  ├─ secrets      ↩  deleted
+  ├─ iam          ↩  deleted
+  ├─ database     ↩  deleted
+  └─ network      ↩  deleted  (network last: DB must be gone first)
+         │
+         ▼
+  ✅ ROLLED_BACK  — cloud is empty, nothing orphaned
+```
+
+Three things make this safe:
+
+- **Undo registered before the create.** If a create succeeds but the response is lost (the ambiguous timeout), the undo still runs and find-or-deletes idempotently.
+- **Every delete is idempotent.** Running rollback twice is harmless.
+- **Dependency order enforced.** Network is deleted last because it still contains the DB's subnet. Temporal's event history guarantees ordering across worker restarts.
+
+### Level 2 — Cleanup itself fails (escalation)
+
+```
+  COMPENSATING  — ingress deregistration blocked by RBAC
+  ├─ namespace    ↩  deleted
+  ├─ secrets      ↩  deleted
+  ├─ iam          ↩  deleted
+  ├─ database     ↩  deleted
+  ├─ ingress      ❌  Forbidden  → added to orphan list
+  └─ network      ↩  deleted
+         │
+         ▼
+  NEEDS_ATTENTION  — workflow pauses, lists orphaned resources,
+                     waits for an operator (default: up to 7 days)
+         │
+         ├── operator sends retry_cleanup  (after fixing RBAC)
+         │         │
+         │         ▼
+         │   COMPENSATING  — retries only the failed steps
+         │         │
+         │         ▼
+         │   ✅ ROLLED_BACK
+         │
+         └── operator sends abandon  (or timer expires)
+                   │
+                   ▼
+             ABANDONED_WITH_ORPHANS  — documented, never silent
+```
+
+The workflow never drops resources without a record. `workflow.query` always shows which resources need manual cleanup.
+
+### Idempotency across resubmissions (panel follow-up)
+
+```
+Run 1:  network ✅  database ✅  namespace ❌  → ABANDONED_WITH_ORPHANS
+        (DB delete also blocked; orphaned DB stays in cloud)
+
+Run 2 (same env-id submitted by engineer):
+        network  → find-or-create by tag → ADOPTED  (same VPC ID)
+        database → find-or-create by tag → ADOPTED  (no duplicate, no extra cost)
+        namespace → succeeds (quota raised)
+        …
+        ✅ READY  — status shows "database: adopted existing"
+```
 
 ---
 
@@ -12,17 +170,17 @@ A working prototype for **Scenario 3 (DevOps Use Case)** from the Temporal Solut
 
 ```
 Developer / Portal
-       │  submit / approve / status
+       │  submit / approve / status / cleanup
        ▼
-  Temporal Server  ←── Worker (Python)
-       │                    │
-       │             ProvisionEnvironmentWorkflow
-       │               │  Activities call:
-       │               ├─ Cloud (AWS or Fake)
-       │               ├─ Kubernetes (simulated)
-       │               └─ DNS / Observability (simulated)
+  Temporal Server  ◄──  Worker (Python)
+       │                      │
+       │               ProvisionEnvironmentWorkflow
+       │                 │  calls Activities:
+       │                 ├─ Cloud (AWS or FakeCloud)
+       │                 ├─ Kubernetes (simulated)
+       │                 └─ DNS / Observability (simulated)
        │
-       └── Event history (durable state)
+       └── Event history (durable state — survives worker restarts)
 ```
 
 The workflow is the **single source of truth** for where an environment is in its lifecycle. Cloud resources are provisioned via activities; retries, timeouts, and compensation are handled by Temporal.
@@ -48,26 +206,6 @@ Approval uses `workflow.update` (not a signal): the approver gets a synchronous 
 
 ### 6. Rollback with NEEDS_ATTENTION escalation
 If cleanup fails (e.g., RBAC prevents deleting a namespace), the workflow does not give up silently. It moves to `NEEDS_ATTENTION`, lists the orphaned resources, and waits for an operator to either `retry_cleanup` or `abandon`. If the operator never responds, the workflow records the orphans and exits with `ABANDONED_WITH_ORPHANS` — never silently dropping resources.
-
----
-
-## Why Temporal (not Kafka, Step Functions, or Restate)?
-
-| Concern | Kafka + consumers | AWS Step Functions | Restate | Temporal |
-|---|---|---|---|---|
-| Durable sleep (wait for DB) | Poll in consumer; lost on restart | Wait state (seconds limit) | Virtual object sleep | `workflow.sleep()` |
-| Human approval gate | Manual out-of-band | Callback token | External input | `workflow.update` with validator |
-| Compensation / saga | Manual, error-prone | Express workflows | Manual | Built-in with `self._undo` list |
-| Query "what happened to env X?" | Query Kafka lag + DB | Execution history API | State query | `workflow.query` |
-| Multi-language | Any consumer | JSON state machine | Java/Kotlin/Python | Go, Java, Python, TS, .NET |
-| Versioning in-flight | Rekey topic | No built-in | No built-in | `workflow.patched()` |
-| Self-hosted option | Yes | No | Yes (beta) | Yes (open source) |
-
-**Kafka** is a durable log — excellent for event streaming, but it doesn't give you workflow-level retries, durable sleeps, human-in-the-loop, or compensation patterns without substantial custom machinery.
-
-**AWS Step Functions** covers the basics but the 90-second wait-state limit makes it unsuitable for database provisioning. It's also AWS-only and uses JSON for logic, not code.
-
-**Restate** is conceptually similar to Temporal but newer (smaller ecosystem, fewer SDK languages, less production battle-testing). For a team on Kubernetes, Temporal's self-hosted option avoids cloud lock-in while Temporal Cloud is available for managed operation.
 
 ---
 
@@ -164,11 +302,12 @@ python cli.py cloud --env dev-42
 
 ---
 
-## Demo: Failure Path (Quota Exceeded + Clean Rollback)
+## Demo: Failure Path (Access Denied + Clean Rollback)
 
 ```bash
-# Inject a permanent fault on namespace creation
-python cli.py fault create_namespace permanent --code QuotaExceeded
+# Inject a permanent fault: service account has no permission to register
+# a route on the shared ALB (a common first-time IAM misconfiguration)
+python cli.py fault register_ingress permanent --code AccessDenied
 
 # Submit a new env
 python cli.py submit dev-99 --team platform --by bob@northwind.example
@@ -191,8 +330,8 @@ This directly addresses the exercise follow-up: *"The database was provisioned s
 # Reset state from previous runs
 python cli.py reset
 
-# 1. Set faults: namespace fails (provisioning), DB cleanup is blocked
-python cli.py fault create_namespace permanent --code QuotaExceeded
+# 1. Set faults: ingress registration fails (provisioning), DB cleanup is blocked
+python cli.py fault register_ingress permanent --code AccessDenied
 python cli.py fault delete_database permanent --code DeletionProtectionEnabled
 
 # 2. Submit and approve
@@ -208,7 +347,7 @@ python cli.py cleanup dev-55 --action abandon --by ops-bob
 # 5. See orphaned DB in cloud
 python cli.py cloud --env dev-55
 
-# 6. Clear faults (quota raised)
+# 6. Clear faults (AccessDenied fixed, DeletionProtectionEnabled removed)
 python cli.py fault --clear
 
 # 7. Engineer resubmits THE SAME env ID
@@ -279,7 +418,7 @@ The workflow tests cover:
 - Permanent failure → saga rollback in reverse dependency order
 - Workflow cancellation → clean rollback
 - Double-submit while running → attaches to same run
-- **Panel follow-up**: DB left behind → resubmit adopts existing DB
+- **Panel follow-up**: DB left behind → resubmit adopts existing DB (ingress re-registered)
 - Worker restart mid-provision → resumes from event history
 - Replay determinism (CI guard before deploying workflow changes)
 

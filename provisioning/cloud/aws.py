@@ -128,8 +128,8 @@ class AwsCloud(FakeCloud):
 
     # -------------------------------------------------------------------- IAM
 
-    def create_iam_and_secrets(self, env_id: str, team: str) -> dict:
-        fault = self._before("create_iam_and_secrets")
+    def create_iam(self, env_id: str, team: str) -> dict:
+        fault = self._before("create_iam")
         role_name = f"env-{env_id}-app"
         trust = {"Version": "2012-10-17", "Statement": [{
             "Effect": "Allow", "Principal": {"Service": "ec2.amazonaws.com"},
@@ -150,16 +150,16 @@ class AwsCloud(FakeCloud):
                 adopted = True
         except ClientError as e:
             raise _classify(e) from e
-        self._after("create_iam_and_secrets", fault)
-        return {"resource_id": role_name, "adopted": adopted, "role_arn": role["Arn"],
-                # Secrets Manager costs money per secret, so it stays simulated.
-                "secret_arn": f"(simulated) secret:env-{env_id}/db"}
+        self._after("create_iam", fault)
+        return {"resource_id": role_name, "adopted": adopted, "role_arn": role["Arn"]}
 
-    def delete_iam_and_secrets(self, env_id: str) -> None:
-        fault = self._before("delete_iam_and_secrets")
+    def delete_iam(self, env_id: str) -> None:
+        fault = self._before("delete_iam")
         try:
             self.iam.delete_role(RoleName=f"env-{env_id}-app")
         except ClientError as e:
             if e.response["Error"]["Code"] != "NoSuchEntity":
                 raise _classify(e) from e
-        self._after("delete_iam_and_secrets", fault)
+        self._after("delete_iam", fault)
+    # create_secrets / delete_secrets inherited from FakeCloud (Secrets Manager
+    # costs money per secret; real calls stay out of scope for this demo)

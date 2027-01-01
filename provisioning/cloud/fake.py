@@ -33,12 +33,12 @@ from .base import PermanentCloudError, ResourceConflict, TransientCloudError
 MANAGED_BY = "temporal-demo"
 
 COST_PER_MONTH = {  # rough, illustrative list prices for the plan step
-    "small": {"network": 0, "database": 30, "iam_secrets": 1, "namespace": 20,
-              "service": 18, "dns": 1, "observability": 10},
-    "medium": {"network": 35, "database": 140, "iam_secrets": 1, "namespace": 80,
-               "service": 18, "dns": 1, "observability": 25},
-    "large": {"network": 70, "database": 560, "iam_secrets": 2, "namespace": 320,
-              "service": 36, "dns": 1, "observability": 60},
+    "small": {"network": 0, "database": 30, "iam": 0, "secrets": 1, "namespace": 20,
+              "ingress": 18, "dns": 1, "observability": 10},
+    "medium": {"network": 35, "database": 140, "iam": 0, "secrets": 1, "namespace": 80,
+               "ingress": 18, "dns": 1, "observability": 25},
+    "large": {"network": 70, "database": 560, "iam": 0, "secrets": 2, "namespace": 320,
+              "ingress": 36, "dns": 1, "observability": 60},
 }
 
 
@@ -172,16 +172,24 @@ class FakeCloud:
     def delete_database(self, env_id: str) -> None:
         self._delete("delete_database", f"env-{env_id}-db")
 
-    def create_iam_and_secrets(self, env_id: str, team: str) -> dict:
+    def create_iam(self, env_id: str, team: str) -> dict:
         return self._create(
-            "create_iam_and_secrets", "iam_secrets", f"env-{env_id}-app-role", env_id, team,
+            "create_iam", "iam", f"env-{env_id}-app-role", env_id, team,
             spec={"policy": "app-default"},
-            attributes={"role_arn": f"arn:aws:iam::123456789012:role/env-{env_id}-app",
-                        "secret_arn": f"arn:aws:secretsmanager:us-west-2:123456789012:"
+            attributes={"role_arn": f"arn:aws:iam::123456789012:role/env-{env_id}-app"})
+
+    def delete_iam(self, env_id: str) -> None:
+        self._delete("delete_iam", f"env-{env_id}-app-role")
+
+    def create_secrets(self, env_id: str, team: str, db_endpoint: str, role_arn: str) -> dict:
+        return self._create(
+            "create_secrets", "secrets", f"env-{env_id}-secret", env_id, team,
+            spec={"db_endpoint": db_endpoint},
+            attributes={"secret_arn": f"arn:aws:secretsmanager:us-west-2:123456789012:"
                                       f"secret:env-{env_id}/db"})
 
-    def delete_iam_and_secrets(self, env_id: str) -> None:
-        self._delete("delete_iam_and_secrets", f"env-{env_id}-app-role")
+    def delete_secrets(self, env_id: str) -> None:
+        self._delete("delete_secrets", f"env-{env_id}-secret")
 
     def create_namespace(self, env_id: str, team: str) -> dict:
         return self._create("create_namespace", "namespace", f"env-{env_id}-ns", env_id,
@@ -191,13 +199,14 @@ class FakeCloud:
     def delete_namespace(self, env_id: str) -> None:
         self._delete("delete_namespace", f"env-{env_id}-ns")
 
-    def register_service(self, env_id: str, team: str) -> dict:
-        return self._create("register_service", "service", f"env-{env_id}-svc", env_id,
-                            team, spec={"mesh": "istio"},
-                            attributes={"lb": f"env-{env_id}.lb.internal"})
+    def register_ingress(self, env_id: str, team: str) -> dict:
+        return self._create("register_ingress", "ingress", f"env-{env_id}-ingress", env_id,
+                            team, spec={"mesh": "istio", "type": "VirtualService"},
+                            attributes={"lb_hostname": f"shared-alb.envs.northwind.internal",
+                                        "hostname": f"{env_id}.envs.northwind.internal"})
 
-    def deregister_service(self, env_id: str) -> None:
-        self._delete("deregister_service", f"env-{env_id}-svc")
+    def deregister_ingress(self, env_id: str) -> None:
+        self._delete("deregister_ingress", f"env-{env_id}-ingress")
 
     def create_dns(self, env_id: str, team: str) -> dict:
         return self._create("create_dns", "dns", f"env-{env_id}-dns", env_id, team,

@@ -119,19 +119,28 @@ class ProvisionEnvironmentWorkflow:
         net = await self._step("network", A.create_network, A.delete_network, base)
         vpc = StepInput(**{**base.__dict__, "depends_on": {"vpc_id": net.attributes["vpc_id"]}})
 
-        # Database and IAM only depend on the network, so run them in parallel.
+        # Database and IAM both only need the network — run them in parallel.
         self._set(Status.PROVISIONING, "database+iam")
-        results = await asyncio.gather(
+        db_ref, iam_ref = await asyncio.gather(
             self._database(req, vpc),
-            self._step("iam_secrets", A.create_iam_and_secrets, A.delete_iam_and_secrets, base),
+            self._step("iam", A.create_iam, A.delete_iam, base),
             return_exceptions=True)
-        for r in results:  # wait for both branches, then surface the first failure
+        for r in (db_ref, iam_ref):
             if isinstance(r, BaseException):
                 raise r
 
+        # Secrets needs the DB endpoint (connection string) and the IAM role ARN
+        # (to scope the resource policy). It runs after both complete.
+        self._set(Status.PROVISIONING, "secrets")
+        secrets_inp = StepInput(**{**base.__dict__, "depends_on": {
+            "db_endpoint": db_ref.attributes.get("endpoint", ""),
+            "role_arn": iam_ref.attributes.get("role_arn", ""),
+        }})
+        await self._step("secrets", A.create_secrets, A.delete_secrets, secrets_inp)
+
         for name, do, undo in [
             ("namespace", A.create_namespace, A.delete_namespace),
-            ("service", A.register_service, A.deregister_service),
+            ("ingress", A.register_ingress, A.deregister_ingress),
             ("dns", A.create_dns, A.delete_dns),
             ("observability", A.register_observability, A.deregister_observability),
         ]:
@@ -184,6 +193,7 @@ class ProvisionEnvironmentWorkflow:
                 rec.detail = st.state
                 if st.state == "available":
                     rec.state = "done"
+                    rec.detail = "adopted existing" if ref.adopted else "available"
                     return ref
                 if st.state == "failed":
                     raise ApplicationError("database entered failed state",

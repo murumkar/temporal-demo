@@ -104,7 +104,7 @@ async def test_happy_path(env, cloud, tq):
     assert result.status == Status.READY
     assert result.endpoint.startswith("https://")
     kinds = {r["kind"] for r in cloud.list_resources(eid).values()}
-    assert kinds == {"network", "database", "iam_secrets", "namespace", "service",
+    assert kinds == {"network", "database", "iam", "secrets", "namespace", "ingress",
                      "dns", "observability"}
 
 
@@ -181,7 +181,7 @@ async def test_permanent_failure_rolls_back_in_reverse_order(env, cloud, tq):
     assert "QuotaExceeded" in s.error
     assert cloud.list_resources(eid) == {}  # nothing orphaned
     states = {x.name: x.state for x in s.steps}
-    assert states["network"] == states["database"] == states["iam_secrets"] == "compensated"
+    assert states["network"] == states["database"] == states["iam"] == states["secrets"] == "compensated"
 
 
 async def test_cancellation_also_rolls_back(env, cloud, tq):
